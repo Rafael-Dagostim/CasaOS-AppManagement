@@ -419,7 +419,11 @@ func rolledBackStill(ctx context.Context, app, from string) bool {
 		return true
 	}
 
-	return digest == from[i+1:]
+	if digest == from[i+1:] {
+		return true
+	}
+	// an index pushed again for another platform still brings back what the owner left (CasaOS#310)
+	return samePlatformImage(target, from[i+1:], digest, servicePlatform(ctx, app, ""))
 }
 
 // stillBlocked says tonight's update would pull, for every service that blocked it, the
@@ -439,7 +443,11 @@ func stillBlocked(ctx context.Context, app string, images []BlockedImage) bool {
 			return false
 		}
 		digest, err := registryDigestOf(image.Image)
-		if err != nil || !docker.ContainsDigest(image.RepoDigests, digest) {
+		if err != nil {
+			return false
+		}
+		if !docker.ContainsDigest(image.RepoDigests, digest) &&
+			!publishedStill(image.Image, image.RepoDigests, digest, servicePlatform(ctx, app, image.Service)) {
 			return false
 		}
 	}
@@ -625,9 +633,13 @@ func runAutoUpdates(ctx context.Context, slot, now time.Time) {
 			run.Apps = append(run.Apps, entry)
 			// nothing to wait for any more
 			seen[app] = time.Time{}
-			// only a real "no update" lifts a block: a failed check says nothing of the image
+			// only a real "no update" lifts a block: a failed check says nothing of the image, nor
+			// does one that could not read what the registry publishes for the box while it still
+			// publishes the image that was blocked (CasaOS#310)
 			if result == codegen.ComposeAppUpdateRunAppStateCurrent {
-				unblocked[app] = true
+				if kept, ok := current.Blocked[app]; !ok || !stillBlocked(ctx, app, kept.Images) {
+					unblocked[app] = true
+				}
 			}
 			continue
 		}
