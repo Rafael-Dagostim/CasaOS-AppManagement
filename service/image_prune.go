@@ -25,7 +25,8 @@ func danglingOnly() filters.Args {
 	return filters.NewArgs(filters.Arg("dangling", "true"))
 }
 
-// oldVersions is the dangling images no installed app names by digest and no container uses.
+// oldVersions is the dangling images no installed app names by digest, no container uses and
+// the owner does not keep: an image kept that lost its tag is not an old version.
 func oldVersions(ctx context.Context, cli cleanupDaemon) ([]image.Summary, error) {
 	list, err := cli.ImageList(ctx, image.ListOptions{Filters: danglingOnly(), SharedSize: true, ContainerCount: true})
 	if err != nil || len(list) == 0 {
@@ -40,9 +41,16 @@ func oldVersions(ctx context.Context, cli cleanupDaemon) ([]image.Summary, error
 	if err != nil {
 		return nil, err
 	}
+	kept, err := keptIDs()
+	if err != nil {
+		return nil, err
+	}
 
 	old := []image.Summary{}
 	for _, img := range list {
+		if _, isKept := kept[img.ID]; isKept {
+			continue
+		}
 		// a container uses it (Containers > 0, or its id on a container whatever the count);
 		// -1 is a daemon that did not count, left to the removal
 		if holds.holdsImage(img.ID) {
@@ -108,26 +116,57 @@ func pruneDanglingImages(ctx context.Context, cli cleanupDaemon) (*codegen.Dangl
 
 	freed := []image.Summary{}
 	for _, img := range old {
-		// a container made since the list holds it; once that cannot be told, nothing more
-		// goes, and what went before is said with the error
-		holds, err := readContainerHolds(ctx, cli)
+		gone, err := pruneOldVersion(ctx, cli, img)
 		if err != nil {
 			return &codegen.DanglingImages{Count: len(freed), Size: reclaimableSize(freed)}, err
 		}
-		if holds.holdsImage(img.ID) {
-			logger.Info("cleanup: an old app version stays, a container uses it now", zap.String("image", img.ID))
-			continue
-		}
-		// by id and not forced: an image a container holds, or one two repositories
-		// name, is refused by the daemon and stays
-		if _, err := cli.ImageRemove(ctx, img.ID, image.RemoveOptions{}); err != nil {
-			logger.Info("cleanup: an old app version stays", zap.String("image", img.ID), zap.Error(err))
-		} else {
+		if gone {
 			freed = append(freed, img)
 		}
 	}
 
 	return &codegen.DanglingImages{Count: len(freed), Size: reclaimableSize(freed)}, nil
+}
+
+// pruneOldVersion deletes one old version, unless it is kept or a container holds it by now. An
+// error is a daemon that cannot say what the containers hold: nothing more goes then.
+func pruneOldVersion(ctx context.Context, cli cleanupDaemon, img image.Summary) (bool, error) {
+	// the look at the kept list and the removal are one step (see imageRemoval)
+	imageRemoval.Lock()
+	defer imageRemoval.Unlock()
+
+	isKept, err := keptNow(img.ID)
+	if err != nil {
+		// a list that cannot be read stops the pass, as the other reads of it do
+		return false, err
+	}
+	if isKept {
+		logger.Info("cleanup: an old app version stays, the owner keeps it", zap.String("image", img.ID))
+		return false, nil
+	}
+	// a container made since the list holds it
+	holds, err := readContainerHolds(ctx, cli)
+	if err != nil {
+		return false, err
+	}
+	if holds.holdsImage(img.ID) {
+		logger.Info("cleanup: an old app version stays, a container uses it now", zap.String("image", img.ID))
+		return false, nil
+	}
+	// by id and not forced: an image a container holds, or one two repositories
+	// name, is refused by the daemon and stays
+	// a request that has gone stops what was not sent yet; one sent is finished (removalContext)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	removing, done := removalContext(ctx)
+	defer done()
+	if _, err := cli.ImageRemove(removing, img.ID, image.RemoveOptions{}); err != nil {
+		logger.Info("cleanup: an old app version stays", zap.String("image", img.ID), zap.Error(err))
+		return false, nil
+	}
+
+	return true, nil
 }
 
 // A dangling image is usually the previous build of one still in use and shares most of

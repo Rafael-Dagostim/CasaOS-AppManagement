@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ReCasaOS/CasaOS-AppManagement/codegen"
@@ -437,9 +438,10 @@ func heldNow(ctx context.Context, cli cleanupDaemon, holds func(containerHolds) 
 	return ""
 }
 
-// leftoverImages is the tagged images no container holds and no installed app names,
-// biggest first. A dangling image is not listed: it is an old app version, counted apart.
-func leftoverImages(images []*image.Summary, protection cleanupProtection, holds containerHolds) []codegen.CleanupImage {
+// leftoverImages is the tagged images no container holds, no installed app names and the
+// owner does not keep (kept: their ids), biggest first. A dangling image is not listed: it
+// is an old app version, counted apart.
+func leftoverImages(images []*image.Summary, protection cleanupProtection, holds containerHolds, kept map[string]struct{}) []codegen.CleanupImage {
 	out := []codegen.CleanupImage{}
 	for _, img := range images {
 		// -1 is "not counted": only a known zero is nobody's
@@ -447,6 +449,9 @@ func leftoverImages(images []*image.Summary, protection cleanupProtection, holds
 			continue
 		}
 		if holds.holdsImage(img.ID) {
+			continue
+		}
+		if _, isKept := kept[img.ID]; isKept {
 			continue
 		}
 		tags := []string{}
@@ -575,17 +580,33 @@ func newCleanupDaemon() (*client.Client, error) {
 //
 // holding is true for a caller that took beginCleanup: nothing else can run then, and
 // the hold it sees is its own.
-func leftovers(ctx context.Context, cli cleanupDaemon, holding bool, kinds ...dockertypes.DiskUsageObject) (usage dockertypes.DiskUsage, images []codegen.CleanupImage, volumes []codegen.CleanupVolume, held ErrCleanupHeld, err error) {
+//
+// kept is the images the owner keeps, read when the images are: the list of what exists
+// that it is checked against is only whole then.
+func leftovers(ctx context.Context, cli cleanupDaemon, holding bool, kinds ...dockertypes.DiskUsageObject) (usage dockertypes.DiskUsage, images []codegen.CleanupImage, volumes []codegen.CleanupVolume, kept []codegen.KeptImage, held ErrCleanupHeld, err error) {
+	// what is kept after this moment is not judged by an inventory taken before it
+	inventoryAt := time.Now()
 	usage, err = cli.DiskUsage(ctx, dockertypes.DiskUsageOptions{Types: kinds})
 	if err != nil {
-		return usage, nil, nil, held, err
+		return usage, nil, nil, nil, held, err
 	}
-	images, volumes = []codegen.CleanupImage{}, []codegen.CleanupVolume{}
-
+	images, volumes, kept = []codegen.CleanupImage{}, []codegen.CleanupVolume{}, []codegen.KeptImage{}
 	// an install, an update, a restore or a build has images and volumes no container
 	// holds yet
-	if reason := cleanupHeld(); reason != "" && !holding {
-		return usage, images, volumes, ErrCleanupHeld{Reason: reason}, nil
+	busy := ""
+	if !holding {
+		busy = cleanupHeld()
+	}
+	if slices.Contains(kinds, dockertypes.ImageObject) {
+		// before anything is offered, and an error here offers nothing: a list that cannot be
+		// read is not an empty one. The file is never rewritten for an image that is missing.
+		if kept, err = readKeptImages(ctx, cli, usage.Images, inventoryAt); err != nil {
+			return usage, nil, nil, nil, held, err
+		}
+	}
+
+	if busy != "" {
+		return usage, images, volumes, kept, ErrCleanupHeld{Reason: busy}, nil
 	}
 	protection, err := appsProtection(ctx)
 	if err != nil {
@@ -593,15 +614,15 @@ func leftovers(ctx context.Context, cli cleanupDaemon, holding bool, kinds ...do
 		// everything, and its name is the only way to mend it
 		logger.Error("cleanup: what an app claims cannot be read, nothing is offered", zap.Error(err))
 
-		return usage, images, volumes, ErrCleanupHeld{Reason: CleanupHeldUnreadable, Detail: err.Error()}, nil
+		return usage, images, volumes, kept, ErrCleanupHeld{Reason: CleanupHeldUnreadable, Detail: err.Error()}, nil
 	}
 	// read last, after the slow measure, so it is the freshest of what this was told
 	holds, err := readContainerHolds(ctx, cli)
 	if err != nil {
-		return usage, nil, nil, held, err
+		return usage, nil, nil, nil, held, err
 	}
 
-	return usage, leftoverImages(usage.Images, protection, holds), leftoverVolumes(usage, protection, holds), held, nil
+	return usage, leftoverImages(usage.Images, protection, holds, keptSet(kept)), leftoverVolumes(usage, protection, holds), kept, held, nil
 }
 
 // DockerCleanup reports what a cleanup could free, and frees nothing.
@@ -616,7 +637,7 @@ func DockerCleanup(ctx context.Context) (*codegen.DockerCleanup, error) {
 }
 
 func dockerCleanup(ctx context.Context, cli cleanupDaemon) (*codegen.DockerCleanup, error) {
-	usage, images, volumes, held, err := leftovers(ctx, cli, false, dockertypes.ImageObject, dockertypes.VolumeObject, dockertypes.BuildCacheObject)
+	usage, images, volumes, kept, held, err := leftovers(ctx, cli, false, dockertypes.ImageObject, dockertypes.VolumeObject, dockertypes.BuildCacheObject)
 	if err != nil {
 		return nil, err
 	}
@@ -629,6 +650,7 @@ func dockerCleanup(ctx context.Context, cli cleanupDaemon) (*codegen.DockerClean
 		Volumes:          volumes,
 		Orphans:          []string{},
 		Held:             held.Reason,
+		Kept:             kept,
 	}
 	// Listed even when an app cannot be read: the folder of an app that is gone is the
 	// usual reason, and removing it is the way out. Not while something runs: an install
@@ -700,7 +722,7 @@ func removeLeftoverImages(ctx context.Context, cli cleanupDaemon, ids []string) 
 	}
 	defer end()
 
-	_, images, _, held, err := leftovers(ctx, cli, true, dockertypes.ImageObject)
+	_, images, _, kept, held, err := leftovers(ctx, cli, true, dockertypes.ImageObject)
 	if err != nil {
 		return nil, err
 	}
@@ -711,50 +733,126 @@ func removeLeftoverImages(ctx context.Context, cli cleanupDaemon, ids []string) 
 	for _, img := range images {
 		offered[img.Id] = img
 	}
+	keeping := keptSet(kept)
 
 	result := &codegen.CleanupResult{Removed: []string{}, Refused: map[string]string{}}
 	for _, id := range ids {
+		if _, isKept := keeping[id]; isKept {
+			result.Refused[id] = keptRefusal
+			continue
+		}
 		img, ok := offered[id]
 		if !ok {
 			result.Refused[id] = "not a leftover any more"
 			continue
 		}
-		// the daemon refuses the last name of an image a container uses, not the others
-		if why := heldNow(ctx, cli, func(h containerHolds) bool { return h.holdsImage(id) }); why != "" {
+		if why := removeLeftoverImage(ctx, cli, img); why != "" {
 			result.Refused[id] = why
 			continue
 		}
-		// By each of its names, never by id: an image with two names is refused by id
-		// unless forced, and nothing here forces. The last name takes the image with it,
-		// which the daemon says with a Deleted line; without one the image is still
-		// there, under a name this did not know.
-		deleted, untagged := false, 0
-		var failed error
-		for _, tag := range img.Tags {
-			answers, err := cli.ImageRemove(ctx, tag, image.RemoveOptions{})
-			if err != nil {
-				failed = err
-				break
-			}
-			untagged++
-			for _, answer := range answers {
-				deleted = deleted || answer.Deleted != ""
-			}
-		}
-		switch {
-		case failed != nil && untagged > 0:
-			result.Refused[id] = fmt.Sprintf("%s (%d of its names were removed)", failed, untagged)
-		case failed != nil:
-			result.Refused[id] = failed.Error()
-		case !deleted:
-			result.Refused[id] = "its names were removed, the image is still referenced"
-		default:
-			result.Removed = append(result.Removed, id)
-			result.Size += img.Size
-		}
+		result.Removed = append(result.Removed, id)
+		result.Size += img.Size
 	}
 
 	return result, nil
+}
+
+// imageRemoval makes the last look at what keeps an image and its removal one step, and a keep
+// another: a keep that comes while an image is removed waits, then finds it gone; one that
+// came first is read by the removal. Held for one image at a time, never across a list.
+var imageRemoval sync.Mutex
+
+// removalContext lets a removal outlive the request that asked for it: the daemon finishes it
+// whether or not the client waits, and imageRemoval must be held until it has.
+// shortcut: five minutes at most for one image, longer on a store slower than that.
+func removalContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Minute)
+}
+
+// removeLeftoverImage deletes one image and says why it stays, or nothing when it is gone.
+func removeLeftoverImage(ctx context.Context, cli cleanupDaemon, img codegen.CleanupImage) string {
+	imageRemoval.Lock()
+	defer imageRemoval.Unlock()
+
+	// kept since the list was read: the owner's word is the last one
+	isKept, readErr := keptNow(img.Id)
+	if readErr != nil {
+		return "the kept images cannot be read: " + readErr.Error()
+	}
+	if isKept {
+		return keptRefusal
+	}
+	// the daemon refuses the last name of an image a container uses, not the others
+	if why := heldNow(ctx, cli, func(h containerHolds) bool { return h.holdsImage(img.Id) }); why != "" {
+		return why
+	}
+	// An image with one name goes by its id: that is the image checked above, whatever the
+	// name does meanwhile, and the daemon takes it unforced. One with several names is refused
+	// by id unless forced, and nothing here forces: it goes by each of its names. The last
+	// name takes the image with it, which the daemon says with a Deleted line; without one
+	// the image is still there, under a name this did not know.
+	// A reference of another repository (a digest) can still keep it from going by id: its name
+	// then goes by itself, and the image stays under that reference, as it did before.
+	refs := img.Tags
+	byID := len(refs) == 1
+	if byID {
+		refs = []string{img.Id, img.Tags[0]}
+	}
+	deleted, untagged := false, 0
+	var failed error
+	removing, done := removalContext(ctx)
+	defer done()
+	for at, tag := range refs {
+		// a name is read by the daemon when it deletes: one that moved to another image since
+		// the list was made would delete that one, which nothing here has looked at.
+		// shortcut: for an image with several names the daemon has no removal by identity, so a
+		// name can still move between this look and the delete; the window is one request, and
+		// it takes an image only if a name is moved onto one nobody uses in that time.
+		current, err := cli.ImageInspect(ctx, tag)
+		if cerrdefs.IsNotFound(err) {
+			continue
+		}
+		if err == nil && current.ID != img.Id {
+			err = fmt.Errorf("the name %s is another image's now", tag)
+		}
+		if err != nil {
+			failed = err
+			break
+		}
+		// a request that has gone stops what was not sent yet; one sent is finished (removalContext)
+		if err := ctx.Err(); err != nil {
+			failed = err
+			break
+		}
+		answers, err := cli.ImageRemove(removing, tag, image.RemoveOptions{})
+		if err != nil {
+			if byID && at == 0 && cerrdefs.IsConflict(err) {
+				continue
+			}
+			failed = err
+			break
+		}
+		untagged++
+		for _, answer := range answers {
+			deleted = deleted || answer.Deleted != ""
+		}
+		if byID && at == 0 {
+			// by id the image went with its one name
+			break
+		}
+	}
+	switch {
+	case failed != nil && untagged > 0:
+		return fmt.Sprintf("%s (%d of its names were removed)", failed, untagged)
+	case failed != nil:
+		return failed.Error()
+	case untagged == 0:
+		return "not there under its names any more"
+	case !deleted:
+		return "its names were removed, the image is still referenced"
+	}
+
+	return ""
 }
 
 // RemoveLeftoverVolumes deletes the volumes asked for that are still leftovers when it runs.
@@ -775,7 +873,7 @@ func removeLeftoverVolumes(ctx context.Context, cli cleanupDaemon, names []strin
 	}
 	defer end()
 
-	usage, _, volumes, held, err := leftovers(ctx, cli, true, dockertypes.VolumeObject)
+	usage, _, volumes, _, held, err := leftovers(ctx, cli, true, dockertypes.VolumeObject)
 	if err != nil {
 		return nil, err
 	}

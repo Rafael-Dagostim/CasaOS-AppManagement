@@ -4,6 +4,7 @@ import (
 	"context"
 	stdjson "encoding/json"
 	"errors"
+	"fmt"
 	"github.com/ReCasaOS/CasaOS-AppManagement/common"
 	"os"
 	"path/filepath"
@@ -20,7 +21,8 @@ import (
 //
 // By itself it only ever takes the two things that hold the data of no app: the old
 // versions an update replaced, and the build cache. Images and volumes of no app stay a
-// choice made in the window, after a list; nothing here can widen that.
+// choice made in the window, after a list; nothing here can widen that. An image the owner
+// keeps is not an old version either.
 
 // CleanupStatePath is where the switch and the last runs are kept. A variable so a test
 // can put it somewhere of its own.
@@ -51,6 +53,8 @@ type cleanupState struct {
 	// the slot last run, or the one that was current when the switch was turned on
 	LastSlot time.Time            `json:"last_slot"`
 	Runs     []codegen.CleanupRun `json:"runs"`
+	// the images the owner keeps out of the cleanup (docker_cleanup_kept.go)
+	Kept []codegen.KeptImage `json:"kept,omitempty"`
 }
 
 var cleanupStateLock sync.Mutex
@@ -62,10 +66,11 @@ func readCleanupState() (cleanupState, error) {
 		return state, nil
 	}
 	if err != nil {
-		return state, err
+		return state, fmt.Errorf("%s: %w", CleanupStatePath, err)
 	}
 	if err := stdjson.Unmarshal(content, &state); err != nil {
-		return state, err
+		// the file is the only thing to mend, and its name is the way to it
+		return state, fmt.Errorf("%s: %w", CleanupStatePath, err)
 	}
 	if state.Runs == nil {
 		state.Runs = []codegen.CleanupRun{}
