@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1910,6 +1911,21 @@ func (a *ComposeApp) UpdateEventPropertiesFromStoreInfo(eventProperties map[stri
 	return nil
 }
 
+func healthCheckURL(scheme, hostname, port, index string) string {
+	// A hostname given with its brackets is already written as in a URL. A bare one goes through JoinHostPort,
+	// which brackets an IPv6 address and leaves IPv4 and names alone; its link-local zone ("fe80::1%eth0") is
+	// written %25 in a URL.
+	host := hostname + ":" + port
+	if !strings.HasPrefix(hostname, "[") {
+		bare := hostname
+		if strings.Contains(bare, ":") { // an IPv6 literal: a name keeps its own escapes
+			bare = strings.Replace(bare, "%", "%25", 1)
+		}
+		host = net.JoinHostPort(bare, port)
+	}
+	return fmt.Sprintf("%s://%s/%s", scheme, host, strings.TrimLeft(index, "/"))
+}
+
 func (a *ComposeApp) HealthCheck() (bool, error) {
 	storeInfo, err := a.StoreInfo(false)
 	if err != nil {
@@ -1926,13 +1942,7 @@ func (a *ComposeApp) HealthCheck() (bool, error) {
 		hostname = *storeInfo.Hostname
 	}
 
-	url := fmt.Sprintf(
-		"%s://%s:%s/%s",
-		scheme,
-		hostname,
-		storeInfo.PortMap,
-		strings.TrimLeft(storeInfo.Index, "/"),
-	)
+	url := healthCheckURL(scheme, hostname, storeInfo.PortMap, storeInfo.Index)
 
 	logger.Info("checking compose app health at the specified web port...", zap.String("name", a.Name), zap.Any("url", url))
 
