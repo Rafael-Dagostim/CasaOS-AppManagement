@@ -17,6 +17,7 @@ import (
 	"github.com/compose-spec/compose-go/v2/types"
 	"github.com/docker/compose/v5/pkg/api"
 	dockertypes "github.com/docker/docker/api/types"
+	"github.com/docker/docker/api/types/container"
 	"go.uber.org/zap"
 )
 
@@ -50,13 +51,12 @@ func withGPU(s types.ServiceConfig, host gpu.Host) types.ServiceConfig {
 		return s
 	}
 
-	hasDRI := false
-	for _, d := range s.Devices {
-		if d.Source == gpu.DevDRI {
-			hasDRI = true
-		}
-	}
-	if !hasDRI {
+	// a node written by hand (renderD128) at its usual place in the container is enough: the whole
+	// directory is not added next to it. A single node given another path is not enough; the whole
+	// directory mapped anywhere is, as it always was.
+	if !slices.ContainsFunc(s.Devices, func(d types.DeviceMapping) bool {
+		return d.Source == gpu.DevDRI || (underDRI(d.Source) && underDRI(d.Target))
+	}) {
 		devices := make([]types.DeviceMapping, 0, len(s.Devices)+1)
 		devices = append(devices, s.Devices...)
 		// "rwm" is what compose-go sets for a device written in a file; the daemon takes the field
@@ -81,6 +81,25 @@ func withGPU(s types.ServiceConfig, host gpu.Host) types.ServiceConfig {
 	}
 	s.GroupAdd = groups
 	return s
+}
+
+// runsWithDRI reports whether a running container was given /dev/dri or a node under it: what
+// Docker has applied, not what the file says (a missing device is filtered out at the start).
+func runsWithDRI(c *dockertypes.ContainerJSON) bool {
+	if c == nil || c.ContainerJSONBase == nil || c.State == nil || !c.State.Running || c.HostConfig == nil {
+		return false
+	}
+	return slices.ContainsFunc(c.HostConfig.Devices, func(d container.DeviceMapping) bool {
+		return underDRI(d.PathOnHost)
+	})
+}
+
+// underDRI reports whether p is /dev/dri or a node under it.
+func underDRI(p string) bool { return p == gpu.DevDRI || strings.HasPrefix(p, gpu.DevDRI+"/") }
+
+// mapsDRI reports whether s maps /dev/dri or a node under it from the host.
+func mapsDRI(s types.ServiceConfig) bool {
+	return slices.ContainsFunc(s.Devices, func(d types.DeviceMapping) bool { return underDRI(d.Source) })
 }
 
 var nvidiaCDIDevice = types.DeviceMapping{Source: gpu.NvidiaCDIAll, Target: gpu.NvidiaCDIAll, Permissions: "rwm"}
@@ -155,6 +174,16 @@ func keepsDevice(s types.ServiceConfig, d types.DeviceMapping) bool {
 func (a *ComposeApp) wantsGPU() bool {
 	for _, s := range a.Services {
 		if gpuWanted(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// mapsDRI reports whether a service maps /dev/dri by hand without asking for the GPU.
+func (a *ComposeApp) mapsDRI() bool {
+	for _, s := range a.Services {
+		if !gpuWanted(s) && mapsDRI(s) {
 			return true
 		}
 	}
@@ -261,7 +290,8 @@ func (a *ComposeApp) throughCreate(ctx context.Context, service composeStopCreat
 // GPUHost reads the host's GPUs; a variable so route tests can replace it.
 var GPUHost = func() gpu.Host { return detectGPU() }
 
-// gpuState is what one service has of the GPU: off if it does not ask. A running container is
+// gpuState is what one service has of the GPU: off if it does not ask (GPUServiceStates says `manual`
+// for one that maps /dev/dri by hand and runs). A running container is
 // active when it has a gpu device request or a cdi one for an NVIDIA device, or when its file asks
 // NVIDIA itself; one with /dev/dri only is active too, unless the host's NVIDIA is ready: then a
 // restart would add the card, and it is pending. Else (no container, one not running, or one with neither) pending when the host can
@@ -299,8 +329,27 @@ func gpuState(wanted, asksNVIDIA bool, host gpu.Host, c *dockertypes.ContainerJS
 // GPUInspectServices is a seam for tests: inspectGPUServices.
 var GPUInspectServices = inspectGPUServices
 
-// inspectGPUServices inspects the containers of the services that ask for the GPU, by service name.
+// inspectGPUServices inspects the containers of the services that ask for the GPU or map /dev/dri, by service name.
 func inspectGPUServices(ctx context.Context, a *ComposeApp) (map[string][]dockertypes.ContainerJSON, error) {
+	return inspectServicesWhere(ctx, a, gpuWanted, false)
+}
+
+// GPUInspectManual is a seam for tests: inspectManualServices.
+var GPUInspectManual = inspectManualServices
+
+// inspectManualServices inspects the containers of the services that only map /dev/dri by hand,
+// for the status of one app. Never an error: what it cannot read hides nothing of the others.
+func inspectManualServices(ctx context.Context, a *ComposeApp) map[string][]dockertypes.ContainerJSON {
+	out, err := inspectServicesWhere(ctx, a, func(s types.ServiceConfig) bool { return !gpuWanted(s) && mapsDRI(s) }, true)
+	if err != nil {
+		logger.Error("failed to inspect the containers of an app that maps /dev/dri by hand", zap.Error(err), zap.String("name", a.Name))
+	}
+	return out
+}
+
+// inspectServicesWhere inspects the containers of the services keep accepts. With lenient, a container
+// that cannot be inspected is logged and left out, and the others are still read.
+func inspectServicesWhere(ctx context.Context, a *ComposeApp, keep func(types.ServiceConfig) bool, lenient bool) (map[string][]dockertypes.ContainerJSON, error) {
 	apiService, dockerClient, err := apiService()
 	if err != nil {
 		return nil, err
@@ -313,10 +362,14 @@ func inspectGPUServices(ctx context.Context, a *ComposeApp) (map[string][]docker
 	}
 
 	out := map[string][]dockertypes.ContainerJSON{}
-	for name, ids := range gpuContainerIDs(a, summaries) {
+	for name, ids := range containerIDsWhere(a, summaries, keep) {
 		for _, id := range ids {
 			c, err := MyService.Docker().DescribeContainer(ctx, id)
 			if err != nil {
+				if lenient {
+					logger.Error("failed to inspect a container that maps /dev/dri by hand", zap.Error(err), zap.String("name", a.Name), zap.String("container", id))
+					continue
+				}
 				return nil, err
 			}
 			out[name] = append(out[name], *c)
@@ -327,9 +380,13 @@ func inspectGPUServices(ctx context.Context, a *ComposeApp) (map[string][]docker
 
 // gpuContainerIDs keeps the containers that belong to a service asking for the GPU, by service name.
 func gpuContainerIDs(a *ComposeApp, summaries []api.ContainerSummary) map[string][]string {
+	return containerIDsWhere(a, summaries, gpuWanted)
+}
+
+func containerIDsWhere(a *ComposeApp, summaries []api.ContainerSummary, keep func(types.ServiceConfig) bool) map[string][]string {
 	ids := map[string][]string{}
 	for _, summary := range summaries {
-		if svc, ok := a.Services[summary.Service]; ok && gpuWanted(svc) {
+		if svc, ok := a.Services[summary.Service]; ok && keep(svc) {
 			ids[summary.Service] = append(ids[summary.Service], summary.ID)
 		}
 	}
@@ -348,6 +405,14 @@ func GPUServiceStates(ctx context.Context, a *ComposeApp, host gpu.Host) map[str
 			containers = nil
 		}
 	}
+	if a.mapsDRI() {
+		if containers == nil {
+			containers = map[string][]dockertypes.ContainerJSON{}
+		}
+		for name, list := range GPUInspectManual(ctx, a) {
+			containers[name] = append(containers[name], list...)
+		}
+	}
 
 	states := make(map[string]string, len(a.Services))
 	for name, svc := range a.Services {
@@ -356,6 +421,8 @@ func GPUServiceStates(ctx context.Context, a *ComposeApp, host gpu.Host) map[str
 		for i := range containers[name] {
 			if s := gpuState(wanted, asks, host, &containers[name][i]); s == "active" {
 				state = s
+			} else if !wanted && runsWithDRI(&containers[name][i]) {
+				state = "manual"
 			}
 		}
 		states[name] = state
